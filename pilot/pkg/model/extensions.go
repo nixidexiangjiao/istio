@@ -30,6 +30,7 @@ import (
 
 	extensions "istio.io/api/extensions/v1alpha1"
 	typeapi "istio.io/api/type/v1beta1"
+	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model/credentials"
 	istionetworking "istio.io/istio/pilot/pkg/networking"
 	"istio.io/istio/pilot/pkg/util/protoconv"
@@ -167,16 +168,39 @@ func (p *WasmPluginWrapper) buildPluginConfig(proxy *Proxy) *wasmextensions.Plug
 		Vm:            buildVMConfig(datasource, p.ResourceVersion, plugin),
 	}
 
-	// Use the legacy fail_open bool instead of the new failure_policy enum:
-	// proxy-wasm-cpp-host's CHECK_FAIL macro only honors PluginBase::fail_open_, which is
-	// populated from config.fail_open(). A failure_policy=FAIL_OPEN alone would not take
-	// effect on mid-stream VM failures (e.g. wasm OOM during streaming response body).
-	// Setting only fail_open also avoids envoy's "only one of fail_open or failure_policy
-	// can be set" validation.
-	// nolint: staticcheck // fail_open is marked deprecated upstream but still honored
-	wasmConfig.FailOpen = plugin.FailStrategy == extensions.FailStrategy_FAIL_OPEN
+	switch plugin.FailStrategy {
+	case extensions.FailStrategy_FAIL_OPEN:
+		// Use the legacy fail_open bool instead of the new failure_policy enum:
+		// proxy-wasm-cpp-host's CHECK_FAIL macro only honors PluginBase::fail_open_, which is
+		// populated from config.fail_open(). A failure_policy=FAIL_OPEN alone would not take
+		// effect on mid-stream VM failures (e.g. wasm OOM during streaming response body).
+		// Setting only fail_open also avoids envoy's "only one of fail_open or failure_policy
+		// can be set" validation.
+		// nolint: staticcheck // fail_open is marked deprecated upstream but still honored
+		wasmConfig.FailOpen = true
+	case extensions.FailStrategy_FAIL_RELOAD:
+		applyFailReloadPolicy(wasmConfig)
+	case extensions.FailStrategy_FAIL_CLOSE:
+		if features.WasmDefaultFailReload {
+			applyFailReloadPolicy(wasmConfig)
+		}
+	}
 
 	return wasmConfig
+}
+
+func applyFailReloadPolicy(wasmConfig *wasmextensions.PluginConfig) {
+	wasmConfig.FailurePolicy = wasmextensions.FailurePolicy_FAIL_RELOAD
+	baseInterval := features.WasmReloadBackoffBaseInterval
+	if baseInterval >= time.Millisecond {
+		wasmConfig.ReloadConfig = &wasmextensions.ReloadConfig{
+			Backoff: &core.BackoffStrategy{
+				BaseInterval: durationpb.New(baseInterval),
+			},
+		}
+	} else if baseInterval != 0 {
+		log.Warnf("ignoring invalid PILOT_WASM_RELOAD_BACKOFF_BASE_INTERVAL=%v (must be >= 1ms); using Envoy default 1s", baseInterval)
+	}
 }
 
 type WasmPluginListenerInfo struct {

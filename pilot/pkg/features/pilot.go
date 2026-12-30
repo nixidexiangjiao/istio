@@ -333,6 +333,20 @@ var (
 			return NativeSidecarModeDisabled
 		}
 	}()
+
+	WasmDefaultFailReload = env.Register(
+		"PILOT_WASM_DEFAULT_FAIL_RELOAD",
+		true,
+		"If enabled, WasmPlugins without an explicit FAIL_OPEN failStrategy (i.e. default zero value FAIL_CLOSE) "+
+			"use Envoy's FailurePolicy_FAIL_RELOAD so crashed or OOM Wasm VMs automatically reload after backoff.",
+	).Get()
+
+	WasmReloadBackoffBaseInterval = env.Register(
+		"PILOT_WASM_RELOAD_BACKOFF_BASE_INTERVAL",
+		0*time.Second,
+		"Base backoff interval for Envoy Wasm FAIL_RELOAD VM recovery (e.g. 200ms, 1s). "+
+			"When 0 (default), Envoy's built-in 1s base interval is used. Values below 1ms are ignored.",
+	).Get()
 )
 
 // UnsafeFeaturesEnabled returns true if any unsafe features are enabled.

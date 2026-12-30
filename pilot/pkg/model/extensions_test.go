@@ -25,6 +25,7 @@ import (
 
 	extensions "istio.io/api/extensions/v1alpha1"
 	"istio.io/api/type/v1beta1"
+	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model/credentials"
 	"istio.io/istio/pilot/pkg/networking"
 	"istio.io/istio/pkg/cluster"
@@ -244,122 +245,138 @@ func TestToSecretName(t *testing.T) {
 
 func TestFailStrategy(t *testing.T) {
 	cases := []struct {
-		desc  string
-		proxy *Proxy
-		in    *extensions.WasmPlugin
-		out   bool
+		desc             string
+		defaultReload    bool
+		backoffInterval  time.Duration
+		in               *extensions.WasmPlugin
+		wantFailOpen     bool
+		wantPolicy       wasmextensions.FailurePolicy
+		wantReloadConfig *wasmextensions.ReloadConfig
 	}{
 		{
-			desc: "close",
-			proxy: &Proxy{
-				IstioVersion: &IstioVersion{Major: 1, Minor: 24, Patch: 0},
-			},
+			desc:          "default unspecified/FAIL_CLOSE uses FAIL_RELOAD",
+			defaultReload: true,
 			in: &extensions.WasmPlugin{
 				Url:          "file://fake.wasm",
 				FailStrategy: extensions.FailStrategy_FAIL_CLOSE,
 			},
-			out: false,
+			wantFailOpen: false,
+			wantPolicy:   wasmextensions.FailurePolicy_FAIL_RELOAD,
 		},
 		{
-			desc: "open",
-			proxy: &Proxy{
-				IstioVersion: &IstioVersion{Major: 1, Minor: 23, Patch: 0},
-			},
+			desc:          "explicit FAIL_OPEN keeps legacy fail_open without failure_policy",
+			defaultReload: true,
 			in: &extensions.WasmPlugin{
 				Url:          "file://fake.wasm",
 				FailStrategy: extensions.FailStrategy_FAIL_OPEN,
 			},
-			out: true,
+			wantFailOpen: true,
+			wantPolicy:   wasmextensions.FailurePolicy_UNSPECIFIED,
+		},
+		{
+			desc:          "explicit FAIL_RELOAD sets FailurePolicy_FAIL_RELOAD",
+			defaultReload: true,
+			in: &extensions.WasmPlugin{
+				Url:          "file://fake.wasm",
+				FailStrategy: extensions.FailStrategy_FAIL_RELOAD,
+			},
+			wantFailOpen: false,
+			wantPolicy:   wasmextensions.FailurePolicy_FAIL_RELOAD,
+		},
+		{
+			desc:          "disable default reload falls back FAIL_CLOSE to UNSPECIFIED (Envoy FAIL_CLOSED)",
+			defaultReload: false,
+			in: &extensions.WasmPlugin{
+				Url:          "file://fake.wasm",
+				FailStrategy: extensions.FailStrategy_FAIL_CLOSE,
+			},
+			wantFailOpen: false,
+			wantPolicy:   wasmextensions.FailurePolicy_UNSPECIFIED,
+		},
+		{
+			desc:          "disable default reload still honors explicit FAIL_RELOAD",
+			defaultReload: false,
+			in: &extensions.WasmPlugin{
+				Url:          "file://fake.wasm",
+				FailStrategy: extensions.FailStrategy_FAIL_RELOAD,
+			},
+			wantFailOpen: false,
+			wantPolicy:   wasmextensions.FailurePolicy_FAIL_RELOAD,
+		},
+		{
+			desc:            "custom backoff base interval applied to FAIL_RELOAD",
+			defaultReload:   true,
+			backoffInterval: 200 * time.Millisecond,
+			in: &extensions.WasmPlugin{
+				Url:          "file://fake.wasm",
+				FailStrategy: extensions.FailStrategy_FAIL_RELOAD,
+			},
+			wantFailOpen: false,
+			wantPolicy:   wasmextensions.FailurePolicy_FAIL_RELOAD,
+			wantReloadConfig: &wasmextensions.ReloadConfig{
+				Backoff: &core.BackoffStrategy{
+					BaseInterval: durationpb.New(200 * time.Millisecond),
+				},
+			},
+		},
+		{
+			desc:            "custom backoff base interval not applied to FAIL_OPEN",
+			defaultReload:   true,
+			backoffInterval: 200 * time.Millisecond,
+			in: &extensions.WasmPlugin{
+				Url:          "file://fake.wasm",
+				FailStrategy: extensions.FailStrategy_FAIL_OPEN,
+			},
+			wantFailOpen:     true,
+			wantPolicy:       wasmextensions.FailurePolicy_UNSPECIFIED,
+			wantReloadConfig: nil,
+		},
+		{
+			desc:            "sub-millisecond backoff base interval ignored to satisfy Envoy validation",
+			defaultReload:   true,
+			backoffInterval: 500 * time.Microsecond,
+			in: &extensions.WasmPlugin{
+				Url:          "file://fake.wasm",
+				FailStrategy: extensions.FailStrategy_FAIL_RELOAD,
+			},
+			wantFailOpen:     false,
+			wantPolicy:       wasmextensions.FailurePolicy_FAIL_RELOAD,
+			wantReloadConfig: nil,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
+			origDefault := features.WasmDefaultFailReload
+			origBackoff := features.WasmReloadBackoffBaseInterval
+			features.WasmDefaultFailReload = tc.defaultReload
+			features.WasmReloadBackoffBaseInterval = tc.backoffInterval
+			t.Cleanup(func() {
+				features.WasmDefaultFailReload = origDefault
+				features.WasmReloadBackoffBaseInterval = origBackoff
+			})
+
 			out := convertToWasmPluginWrapper(config.Config{Spec: tc.in})
 			if out == nil {
 				t.Fatal("must not get nil")
 			}
-			filter := out.BuildHTTPWasmFilter(tc.proxy)
-			if out == nil {
+			filter := out.BuildHTTPWasmFilter(&Proxy{
+				IstioVersion: &IstioVersion{Major: 1, Minor: 27, Patch: 0},
+			})
+			if filter == nil {
 				t.Fatal("filter can not be nil")
 			}
 
 			// nolint: staticcheck // FailOpen deprecated
-			if got := filter.Config.FailOpen; got != tc.out {
-				t.Errorf("got %t, want %t", got, tc.out)
+			if got := filter.Config.FailOpen; got != tc.wantFailOpen {
+				t.Errorf("FailOpen: got %t, want %t", got, tc.wantFailOpen)
 			}
+			if got := filter.Config.FailurePolicy; got != tc.wantPolicy {
+				t.Errorf("FailurePolicy: got %v, want %v", got, tc.wantPolicy)
+			}
+			assert.Equal(t, filter.Config.ReloadConfig, tc.wantReloadConfig)
 		})
 	}
 }
-
-//func TestFailurePolicy(t *testing.T) {
-//	cases := []struct {
-//		desc  string
-//		proxy *Proxy
-//		in    *extensions.WasmPlugin
-//		out   wasmextensions.FailurePolicy
-//	}{
-//		{
-//			desc: "UNSPECIFIED",
-//			proxy: &Proxy{
-//				IstioVersion: &IstioVersion{Major: 1, Minor: 24, Patch: 0},
-//			},
-//			in: &extensions.WasmPlugin{
-//				Url:          "file://fake.wasm",
-//				FailStrategy: extensions.FailStrategy_FAIL_CLOSE,
-//			},
-//			out: wasmextensions.FailurePolicy_UNSPECIFIED,
-//		},
-//		{
-//			desc: "CLOSED",
-//			proxy: &Proxy{
-//				IstioVersion: &IstioVersion{Major: 1, Minor: 25, Patch: 0},
-//			},
-//			in: &extensions.WasmPlugin{
-//				Url:          "file://fake.wasm",
-//				FailStrategy: extensions.FailStrategy_FAIL_CLOSE,
-//			},
-//			out: wasmextensions.FailurePolicy_FAIL_CLOSED,
-//		},
-//		{
-//			desc: "OPEN",
-//			proxy: &Proxy{
-//				IstioVersion: &IstioVersion{Major: 1, Minor: 25, Patch: 0},
-//			},
-//			in: &extensions.WasmPlugin{
-//				Url:          "file://fake.wasm",
-//				FailStrategy: extensions.FailStrategy_FAIL_OPEN,
-//			},
-//			out: wasmextensions.FailurePolicy_FAIL_OPEN,
-//		},
-//		{
-//			desc: "RELOAD",
-//			proxy: &Proxy{
-//				IstioVersion: &IstioVersion{Major: 1, Minor: 25, Patch: 0},
-//			},
-//			in: &extensions.WasmPlugin{
-//				Url:          "file://fake.wasm",
-//				FailStrategy: extensions.FailStrategy_FAIL_RELOAD,
-//			},
-//			out: wasmextensions.FailurePolicy_FAIL_RELOAD,
-//		},
-//	}
-//	for _, tc := range cases {
-//		t.Run(tc.desc, func(t *testing.T) {
-//			out := convertToWasmPluginWrapper(config.Config{Spec: tc.in})
-//			if out == nil {
-//				t.Fatal("must not get nil")
-//			}
-//			filter := out.BuildHTTPWasmFilter(tc.proxy)
-//			if out == nil {
-//				t.Fatal("filter can not be nil")
-//			}
-//
-//			if got := filter.Config.FailurePolicy; got != tc.out {
-//				t.Errorf("got %v, want %v", got, tc.out)
-//			}
-//		})
-//	}
-//}
 
 func TestMatchListener(t *testing.T) {
 	cases := []struct {

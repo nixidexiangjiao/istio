@@ -65,6 +65,7 @@ func TestInsertedExtensionConfigurations(t *testing.T) {
 		Config: &wasmextension.PluginConfig{
 			Name:          "istio-system.someAuthNFilter",
 			Configuration: &anypb.Any{},
+			FailurePolicy: wasmextension.FailurePolicy_FAIL_RELOAD,
 			Vm: &wasmextension.PluginConfig_VmConfig{
 				VmConfig: &wasmextension.VmConfig{
 					Runtime: "envoy.wasm.runtime.v8",
@@ -96,6 +97,7 @@ func TestInsertedExtensionConfigurations(t *testing.T) {
 		Config: &wasmextension.PluginConfig{
 			Name:          "istio-system.someNetworkFilter",
 			Configuration: &anypb.Any{},
+			FailurePolicy: wasmextension.FailurePolicy_FAIL_RELOAD,
 			Vm: &wasmextension.PluginConfig_VmConfig{
 				VmConfig: &wasmextension.VmConfig{
 					Runtime: "envoy.wasm.runtime.v8",
